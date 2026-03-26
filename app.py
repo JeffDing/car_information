@@ -444,6 +444,11 @@ def create_interface():
             # 实际查询 - vin_text是清理后的原始文本
             vin_text, core_info = query_vehicle_info(input_text)
             
+            # 检查是否是错误信息（core_info为空且vin_text包含错误提示）
+            if not core_info and vin_text:
+                # 直接显示错误信息
+                return [vin_text] + [""] * len(core_labels)
+            
             # 解析VIN详细信息，获取汇总文本
             vin_details, summary_text = parse_vin_details(vin_text)
             
