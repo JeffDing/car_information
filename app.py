@@ -3,11 +3,15 @@ import gradio as gr
 from openai import OpenAI
 import httpx
 import time
+import re
 
 # 从环境变量获取配置
 API_URL = os.environ.get("API_URL", "")
 MODEL_NAME = os.environ.get("MODEL_NAME", "")
 API_KEY = os.environ.get("API_KEY", "")
+
+# VIN码正则表达式：17位字母和数字（不含I、O、Q）
+VIN_PATTERN = re.compile(r'^[A-HJ-NPR-Z0-9]{17}$')
 
 # 初始化OpenAI客户端，配置更长的超时时间
 if API_URL and API_KEY:
@@ -20,27 +24,56 @@ if API_URL and API_KEY:
 else:
     client = None
 
+def validate_vin(vin):
+    """
+    验证VIN码格式
+    返回: (is_valid, error_message)
+    """
+    if not vin or not vin.strip():
+        return False, "请输入VIN码"
+    
+    vin = vin.strip().upper()
+    
+    # 检查长度
+    if len(vin) != 17:
+        return False, f"VIN码必须是17位，当前输入了{len(vin)}位"
+    
+    # 检查字符格式
+    if not VIN_PATTERN.match(vin):
+        # 检查是否包含非法字符
+        invalid_chars = set(re.findall(r'[^A-HJ-NPR-Z0-9]', vin))
+        if invalid_chars:
+            return False, f"VIN码包含非法字符: {', '.join(invalid_chars)}。VIN码只能包含数字和字母（不含I、O、Q）"
+        return False, "VIN码格式不正确，请检查输入"
+    
+    return True, ""
+
 def query_vehicle_info(user_input):
     """
     调用大模型API查询车辆信息
     返回: (vin_text, core_info) - vin_text是清理后的原始文本，core_info是解析后的字典
     """
     if not user_input or user_input.strip() == "":
-        return "", {}
+        return "请输入VIN码", {}
+    
+    # 验证VIN码格式
+    is_valid, error_msg = validate_vin(user_input)
+    if not is_valid:
+        return f"❌ 输入错误: {error_msg}", {}
     
     if not API_URL or not MODEL_NAME or not API_KEY or not client:
         return "环境变量未正确设置，请检查API_URL、MODEL_NAME和API_KEY", {}
     
     # 构建提示词
-    prompt = f"""请分析以下车辆信息（可能是车辆型号或车架号VIN），并提供详细的解析结果。
+    prompt = f"""请分析以下VIN码（车架号），并提供详细的解析结果。
 
 用户输入：{user_input}
 
 请按照以下格式返回结果：
 
-## VIN解析（如果是VIN码）
+## VIN解析
 请逐段解析VIN码的每一位含义，格式如：
-- 第X位 [字符]：含义说明
+- 第X位 [字符]：含义说明——详细描述。
 
 ## 车辆核心信息
 请提供以下信息：
@@ -112,10 +145,12 @@ def query_vehicle_info(user_input):
 def extract_vin_section(content):
     """
     提取VIN解析部分的内容，去除标题
+    支持VIN码解析和车型名称解析两种情况
     """
     lines = content.split('\n')
     vin_section = []
     in_vin_section = False
+    found_vin_title = False
     
     for line in lines:
         stripped_line = line.strip()
@@ -123,10 +158,11 @@ def extract_vin_section(content):
         # 检测VIN解析标题（多种格式）
         if 'VIN解析' in stripped_line or 'VIN 逐段解析' in stripped_line:
             in_vin_section = True
+            found_vin_title = True
             continue  # 跳过标题行
         
         # 检测核心信息标题，结束VIN部分
-        if '核心信息' in stripped_line or ('车辆' in stripped_line and '信息' in stripped_line):
+        if '核心信息' in stripped_line or ('车辆' in stripped_line and '信息' in stripped_line and '核心' in stripped_line):
             in_vin_section = False
             continue
         
@@ -136,11 +172,85 @@ def extract_vin_section(content):
             if stripped_line and not stripped_line.startswith('#'):
                 vin_section.append(stripped_line)
     
-    # 如果没有找到VIN部分，返回原始内容
-    if not vin_section:
-        return content
+    # 如果找到了VIN部分且有内容，返回提取的内容
+    if found_vin_title and vin_section:
+        return '\n'.join(vin_section)
     
-    return '\n'.join(vin_section)
+    # 如果没有找到VIN标题，说明可能是车型名称输入
+    # 提取核心信息之前的所有内容作为解析结果
+    if not found_vin_title:
+        all_content = []
+        for line in lines:
+            stripped_line = line.strip()
+            # 遇到核心信息标题就停止
+            if '核心信息' in stripped_line or ('车辆' in stripped_line and '信息' in stripped_line and '核心' in stripped_line):
+                break
+            # 跳过空行和markdown标题
+            if stripped_line and not stripped_line.startswith('#'):
+                all_content.append(stripped_line)
+        
+        if all_content:
+            return '\n'.join(all_content)
+    
+    # 如果都没有，返回原始内容
+    return content
+
+def parse_vin_details(vin_text):
+    """
+    解析VIN码详细信息，提取标签和值
+    格式：- 第X位 [字符]：含义说明——详细描述
+    返回: (details_dict, summary_text)
+    """
+    import re
+    details = {}
+    summary_lines = []
+    
+    lines = vin_text.split('\n')
+    
+    for line in lines:
+        line = line.strip()
+        if not line or not line.startswith('-'):
+            continue
+        
+        # 移除开头的 '- '
+        content = line[1:].strip()
+        
+        # 查找第一个冒号的位置
+        colon_pos = content.find('：')
+        if colon_pos == -1:
+            colon_pos = content.find(':')
+        
+        if colon_pos == -1:
+            continue
+        
+        # 提取位置信息作为key（第X位 或 第X-Y位）
+        # 使用正则表达式匹配 "第X位" 或 "第X-Y位"
+        pos_match = re.match(r'(第\d+(-\d+)?位)', content[:colon_pos])
+        if pos_match:
+            key = pos_match.group(1)
+        else:
+            # 如果正则匹配失败，使用整个前缀
+            key = content[:colon_pos].strip()
+        
+        # 提取标签（第一个冒号后面的内容）
+        label_part = content[colon_pos + 1:].strip()
+        
+        # 查找破折号的位置（——）
+        dash_pos = label_part.find('——')
+        if dash_pos == -1:
+            # 如果没有破折号，整个作为值
+            label = label_part
+            value = ""
+        else:
+            # 分割标签和值
+            label = label_part[:dash_pos].strip()
+            value = label_part[dash_pos + 2:].strip()  # +2 因为——是两个字符
+        
+        details[key] = {'label': label, 'value': value}
+        summary_lines.append(line)
+    
+    summary_text = '\n'.join(summary_lines)
+    return details, summary_text
 
 def parse_core_info(content):
     """
@@ -260,7 +370,7 @@ def create_interface():
                 🚗 车辆信息查询系统
             </div>
             <p style="text-align: center; color: #7f8c8d; font-size: 14px;">
-                输入车辆型号或车架号(VIN)，获取详细车辆信息
+                输入车架号(VIN码)，获取详细车辆信息
             </p>
         """)
         
@@ -271,8 +381,8 @@ def create_interface():
                 gr.HTML('<div class="section-title">📝 输入查询</div>')
                 
                 user_input = gr.Textbox(
-                    label="请输入车辆型号或车架号(VIN)",
-                    placeholder="请输入车辆型号或车架号(VIN)",
+                    label="请输入车架号(VIN码，共17位)",
+                    placeholder="例如：LSGGF52X3AF05****",
                     lines=3,
                     elem_classes=["input-box"]
                 )
@@ -288,8 +398,9 @@ def create_interface():
                     <div style="margin-top: 20px; padding: 15px; background-color: #e8f4f8; border-radius: 8px;">
                         <h4 style="color: #2980b9; margin-bottom: 10px;">💡 使用说明</h4>
                         <ul style="color: #34495e; font-size: 13px; line-height: 1.8;">
-                            <li>支持输入VIN码（17位车架号）</li>
-                            <li>支持输入车辆型号名称</li>
+                            <li>请输入17位VIN码（车架号）</li>
+                            <li>VIN码只能包含数字和字母（不含I、O、Q）</li>
+                            <li>VIN码可在车辆行驶证上找到</li>
                             <li>点击查询按钮或按回车键查询</li>
                         </ul>
                     </div>
@@ -301,10 +412,10 @@ def create_interface():
                 
                 # 使用页签显示车辆信息解析结果
                 with gr.Tabs() as tabs:
-                    # 车辆型号解析页签 - 使用单个大文本框
+                    # 车辆型号解析页签 - 只保留一个文本框
                     with gr.TabItem("📋 车辆型号解析"):
-                        vin_textbox = gr.Textbox(
-                            label="车辆信息解析结果",
+                        vin_summary = gr.Textbox(
+                            label="",
                             value="",
                             lines=15,
                             interactive=False,
@@ -333,6 +444,9 @@ def create_interface():
             # 实际查询 - vin_text是清理后的原始文本
             vin_text, core_info = query_vehicle_info(input_text)
             
+            # 解析VIN详细信息，获取汇总文本
+            vin_details, summary_text = parse_vin_details(vin_text)
+            
             # 准备核心信息输出
             core_outputs = {}
             for label in core_labels:
@@ -350,10 +464,10 @@ def create_interface():
                     if not found:
                         core_outputs[label] = ""
             
-            return [vin_text] + list(core_outputs.values())
+            return [summary_text] + list(core_outputs.values())
         
         # 设置输出组件列表
-        output_components = [vin_textbox] + list(core_fields.values())
+        output_components = [vin_summary] + list(core_fields.values())
         
         query_btn.click(
             fn=on_query,
