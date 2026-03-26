@@ -1,0 +1,390 @@
+import os
+import gradio as gr
+from openai import OpenAI
+import httpx
+import time
+
+# 从环境变量获取配置
+API_URL = os.environ.get("API_URL", "")
+MODEL_NAME = os.environ.get("MODEL_NAME", "")
+API_KEY = os.environ.get("API_KEY", "")
+
+# 初始化OpenAI客户端，配置更长的超时时间
+if API_URL and API_KEY:
+    client = OpenAI(
+        api_key=API_KEY,
+        base_url=API_URL,
+        timeout=httpx.Timeout(300.0, connect=60.0),  # 总超时300秒，连接超时60秒
+        max_retries=2  # OpenAI库内置重试
+    )
+else:
+    client = None
+
+def query_vehicle_info(user_input):
+    """
+    调用大模型API查询车辆信息
+    返回: (vin_text, core_info) - vin_text是清理后的原始文本，core_info是解析后的字典
+    """
+    if not user_input or user_input.strip() == "":
+        return "", {}
+    
+    if not API_URL or not MODEL_NAME or not API_KEY or not client:
+        return "环境变量未正确设置，请检查API_URL、MODEL_NAME和API_KEY", {}
+    
+    # 构建提示词
+    prompt = f"""请分析以下车辆信息（可能是车辆型号或车架号VIN），并提供详细的解析结果。
+
+用户输入：{user_input}
+
+请按照以下格式返回结果：
+
+## VIN解析（如果是VIN码）
+请逐段解析VIN码的每一位含义，格式如：
+- 第X位 [字符]：含义说明
+
+## 车辆核心信息
+请提供以下信息：
+- 品牌/车型：
+- 底盘代号：
+- 发动机：
+- 变速箱：
+- 驱动形式：
+- 车身：
+- 产地：
+- 年款：
+
+请确保信息准确、详细。"""
+    
+    # 重试机制
+    max_retries = 3
+    retry_delay = 5  # 重试间隔秒数
+    
+    for attempt in range(max_retries):
+        try:
+            # 使用OpenAI库调用API
+            response = client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.7,
+                max_tokens=2000
+            )
+            
+            # 获取响应内容
+            content = response.choices[0].message.content
+            
+            # 清理markdown语法
+            content = content.replace('**', '')  # 移除粗体标记
+            content = content.replace('__', '')  # 移除另一种粗体标记
+            content = content.replace('*', '')   # 移除斜体标记
+            content = content.replace('_', '')   # 移除另一种斜体标记
+            content = content.replace('`', '')   # 移除代码标记
+            
+            # 提取VIN解析部分内容
+            vin_text = extract_vin_section(content)
+            
+            # 解析核心信息
+            core_info = parse_core_info(content)
+            
+            return vin_text, core_info
+            
+        except Exception as e:
+            error_msg = str(e)
+            # 判断是否为超时或连接错误
+            if "timeout" in error_msg.lower() or "timed out" in error_msg.lower() or "connection" in error_msg.lower():
+                if attempt < max_retries - 1:
+                    # 还有重试机会
+                    time.sleep(retry_delay)
+                    continue
+                else:
+                    return f"API连接失败，已重试{max_retries}次。错误信息: {error_msg}", {}
+            else:
+                if attempt < max_retries - 1:
+                    # 还有重试机会
+                    time.sleep(retry_delay)
+                    continue
+                else:
+                    return f"API调用失败: {error_msg}", {}
+    
+    return "未知错误", {}
+
+def extract_vin_section(content):
+    """
+    提取VIN解析部分的内容，去除标题
+    """
+    lines = content.split('\n')
+    vin_section = []
+    in_vin_section = False
+    
+    for line in lines:
+        stripped_line = line.strip()
+        
+        # 检测VIN解析标题（多种格式）
+        if 'VIN解析' in stripped_line or 'VIN 逐段解析' in stripped_line:
+            in_vin_section = True
+            continue  # 跳过标题行
+        
+        # 检测核心信息标题，结束VIN部分
+        if '核心信息' in stripped_line or ('车辆' in stripped_line and '信息' in stripped_line):
+            in_vin_section = False
+            continue
+        
+        # 如果在VIN部分，收集内容
+        if in_vin_section:
+            # 跳过空行和markdown标题
+            if stripped_line and not stripped_line.startswith('#'):
+                vin_section.append(stripped_line)
+    
+    # 如果没有找到VIN部分，返回原始内容
+    if not vin_section:
+        return content
+    
+    return '\n'.join(vin_section)
+
+def parse_core_info(content):
+    """
+    只解析车辆核心信息
+    """
+    core_info = {}
+    
+    lines = content.split('\n')
+    current_section = None
+    
+    for i, line in enumerate(lines):
+        line = line.strip()
+        
+        # 判断当前区域
+        if '核心信息' in line or ('车辆' in line and '信息' in line):
+            current_section = 'core'
+            continue
+        
+        # 跳过空行和标题行
+        if not line or line.startswith('#'):
+            continue
+        
+        # 解析核心信息
+        if current_section == 'core':
+            # 支持格式：
+            # 1. - 字段：值
+            # 2. 字段：值
+            if line.startswith('-'):
+                content_part = line[1:].strip()
+            else:
+                content_part = line
+            
+            # 尝试多种分隔符
+            if '：' in content_part:
+                parts = content_part.split('：', 1)
+            elif ':' in content_part:
+                parts = content_part.split(':', 1)
+            else:
+                parts = None
+            
+            if parts and len(parts) == 2:
+                key = parts[0].strip()
+                value = parts[1].strip()
+                # 标准化key的名称
+                key_mapping = {
+                    '品牌/车型': '品牌/车型',
+                    '品牌': '品牌/车型',
+                    '车型': '品牌/车型',
+                    '底盘代号': '底盘代号',
+                    '底盘': '底盘代号',
+                    '发动机': '发动机',
+                    '变速箱': '变速箱',
+                    '驱动形式': '驱动形式',
+                    '驱动': '驱动形式',
+                    '车身': '车身',
+                    '产地': '产地',
+                    '年款': '年款',
+                    '年份': '年款'
+                }
+                standard_key = key_mapping.get(key, key)
+                core_info[standard_key] = value
+    
+    return core_info
+
+def create_interface():
+    """
+    创建Gradio界面
+    """
+    # 自定义CSS样式
+    custom_css = """
+    .gradio-container {
+        font-family: 'Microsoft YaHei', 'SimHei', Arial, sans-serif !important;
+    }
+    .main-title {
+        text-align: center;
+        color: #2c3e50;
+        font-size: 28px;
+        font-weight: bold;
+        margin-bottom: 10px;
+    }
+    .section-title {
+        color: #34495e;
+        font-size: 20px;
+        font-weight: bold;
+        margin-top: 20px;
+        margin-bottom: 10px;
+        border-bottom: 2px solid #3498db;
+        padding-bottom: 5px;
+    }
+    .input-box {
+        border: 2px solid #3498db !important;
+        border-radius: 8px !important;
+    }
+    .info-box {
+        background-color: #f8f9fa !important;
+        border: 1px solid #dee2e6 !important;
+        border-radius: 6px !important;
+    }
+    .left-panel {
+        background-color: #ffffff;
+        padding: 20px;
+        border-radius: 10px;
+        box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+    }
+    .right-panel {
+        background-color: #ffffff;
+        padding: 20px;
+        border-radius: 10px;
+        box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+    }
+    """
+    
+    with gr.Blocks(css=custom_css, title="车辆信息查询系统") as demo:
+        # 标题
+        gr.HTML("""
+            <div class="main-title">
+                🚗 车辆信息查询系统
+            </div>
+            <p style="text-align: center; color: #7f8c8d; font-size: 14px;">
+                输入车辆型号或车架号(VIN)，获取详细车辆信息
+            </p>
+        """)
+        
+        # 左右布局
+        with gr.Row():
+            # 左侧：输入区域
+            with gr.Column(scale=1, elem_classes=["left-panel"]):
+                gr.HTML('<div class="section-title">📝 输入查询</div>')
+                
+                user_input = gr.Textbox(
+                    label="请输入车辆型号或车架号(VIN)",
+                    placeholder="请输入车辆型号或车架号(VIN)",
+                    lines=3,
+                    elem_classes=["input-box"]
+                )
+                
+                query_btn = gr.Button(
+                    "🔍 查询车辆信息",
+                    variant="primary",
+                    size="lg"
+                )
+                
+                # 添加使用说明
+                gr.HTML("""
+                    <div style="margin-top: 20px; padding: 15px; background-color: #e8f4f8; border-radius: 8px;">
+                        <h4 style="color: #2980b9; margin-bottom: 10px;">💡 使用说明</h4>
+                        <ul style="color: #34495e; font-size: 13px; line-height: 1.8;">
+                            <li>支持输入VIN码（17位车架号）</li>
+                            <li>支持输入车辆型号名称</li>
+                            <li>点击查询按钮或按回车键查询</li>
+                        </ul>
+                    </div>
+                """)
+            
+            # 右侧：结果显示区域
+            with gr.Column(scale=2, elem_classes=["right-panel"]):
+                gr.HTML('<div class="section-title">📊 查询结果</div>')
+                
+                # 使用页签显示车辆信息解析结果
+                with gr.Tabs() as tabs:
+                    # 车辆型号解析页签 - 使用单个大文本框
+                    with gr.TabItem("📋 车辆型号解析"):
+                        vin_textbox = gr.Textbox(
+                            label="车辆信息解析结果",
+                            value="",
+                            lines=15,
+                            interactive=False,
+                            elem_classes=["info-box"]
+                        )
+                    
+                    # 车辆核心信息页签
+                    with gr.TabItem("🚙 车辆核心信息"):
+                        core_fields = {}
+                        core_labels = [
+                            "品牌/车型", "底盘代号", "发动机", 
+                            "变速箱", "驱动形式", "车身",
+                            "产地", "年款"
+                        ]
+                        
+                        for label in core_labels:
+                            core_fields[label] = gr.Textbox(
+                                label=label,
+                                value="",
+                                interactive=False,
+                                elem_classes=["info-box"]
+                            )
+        
+        # 绑定查询事件
+        def on_query(input_text):
+            # 实际查询 - vin_text是清理后的原始文本
+            vin_text, core_info = query_vehicle_info(input_text)
+            
+            # 准备核心信息输出
+            core_outputs = {}
+            for label in core_labels:
+                # 尝试直接匹配
+                if label in core_info:
+                    core_outputs[label] = core_info[label]
+                else:
+                    # 尝试模糊匹配
+                    found = False
+                    for key, value in core_info.items():
+                        if label in key or key in label:
+                            core_outputs[label] = value
+                            found = True
+                            break
+                    if not found:
+                        core_outputs[label] = ""
+            
+            return [vin_text] + list(core_outputs.values())
+        
+        # 设置输出组件列表
+        output_components = [vin_textbox] + list(core_fields.values())
+        
+        query_btn.click(
+            fn=on_query,
+            inputs=[user_input],
+            outputs=output_components
+        )
+        
+        # 回车键也可以触发查询
+        user_input.submit(
+            fn=on_query,
+            inputs=[user_input],
+            outputs=output_components
+        )
+    
+    return demo
+
+if __name__ == "__main__":
+    # 检查环境变量
+    if not API_URL or not MODEL_NAME or not API_KEY:
+        print("警告：请确保设置了以下环境变量：")
+        print("  - API_URL: API基础地址")
+        print("  - MODEL_NAME: 模型名称")
+        print("  - API_KEY: API密钥")
+        print("\n可以通过 run.sh 或 run.bat 脚本设置环境变量并启动应用")
+    
+    demo = create_interface()
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=7860,
+        share=False,
+        show_error=True,
+        # 增加最大线程数
+        max_threads=40
+    )
